@@ -154,11 +154,24 @@ struct FailedAuthRecord
 	var string ip;
 	var int count;
 	var string lastUpdate;
+	var float lastUpdateRT;
 };
 
 var array<FailedAuthRecord> authFails;
 
 var globalconfig int MaxAuthFails;
+
+/** TTL after which a stale FailedAuthRecord is evicted. 0 -> default (3600s). */
+var globalconfig int AuthFailTTLSeconds;
+
+/** Hard cap on the size of authFails. 0 -> default (1024). */
+var globalconfig int MaxAuthFailRecords;
+
+/** Interval for the periodic memory-watch log line. 0 -> default (600s). */
+var globalconfig int MemWatchIntervalSeconds;
+
+/** Owns the looping timer that drives the periodic eviction sweep + log line. */
+var WebAdminMemWatch memWatch;
 
 function init()
 {
@@ -199,6 +212,21 @@ function init()
 	if (MaxAuthFails == 0)
 	{
 		MaxAuthFails = 5;
+	}
+
+	if (AuthFailTTLSeconds <= 0)
+	{
+		AuthFailTTLSeconds = 3600;
+	}
+
+	if (MaxAuthFailRecords <= 0)
+	{
+		MaxAuthFailRecords = 1024;
+	}
+
+	if (MemWatchIntervalSeconds <= 0)
+	{
+		MemWatchIntervalSeconds = 600;
 	}
 
 	if (doSaveConfig)
@@ -281,6 +309,13 @@ function init()
 	`endif
 
 	initQueryHandlers();
+
+	memWatch = WebAdminMemWatch(WorldInfo.Spawn(class'WebAdminMemWatch'));
+	if (memWatch != none)
+	{
+		memWatch.owner_app = self;
+		memWatch.SetTimer(MemWatchIntervalSeconds, true, 'Tick_MemWatch');
+	}
 }
 
 function loadWebAdminSkins()
@@ -315,6 +350,13 @@ function CleanupMsgSpecs()
 function CleanupApp()
 {
 	local IQueryHandler handler;
+	if (memWatch != none)
+	{
+		memWatch.ClearTimer('Tick_MemWatch');
+		memWatch.owner_app = none;
+		memWatch.Destroy();
+		memWatch = none;
+	}
 	foreach handlers(handler)
 	{
 		handler.cleanup();
@@ -940,9 +982,16 @@ function bool exceededAuthFail(out WebAdminQuery q, string username)
 function recordAuthFail(out WebAdminQuery q, string username)
 {
 	local int idx;
+	evictStaleAuthFails();
 	idx = authFails.find('ip', q.request.RemoteAddr);
 	if (idx == INDEX_NONE)
 	{
+		// Cap the array even if every entry is fresh — bounds worst-case
+		// growth from a flood of unique-IP probes within one TTL window.
+		if (MaxAuthFailRecords > 0 && authFails.length >= MaxAuthFailRecords)
+		{
+			authFails.remove(0, 1);
+		}
 		idx = authFails.length;
 		authFails.length = idx+1;
 		authFails[idx].count = 0;
@@ -950,6 +999,46 @@ function recordAuthFail(out WebAdminQuery q, string username)
 	}
 	authFails[idx].count = authFails[idx].count + 1;
 	authFails[idx].lastUpdate = timestamp();
+	authFails[idx].lastUpdateRT = WorldInfo.RealTimeSeconds;
+}
+
+/**
+ * Walk authFails once and remove records whose lastUpdateRT is older than
+ * AuthFailTTLSeconds. Cheap O(n) sweep; called from recordAuthFail (so it
+ * runs at most as often as auth attempts) and from the periodic mem-watch
+ * timer (so idle servers also drain).
+ */
+function evictStaleAuthFails()
+{
+	local int i;
+	local float cutoff;
+
+	if (AuthFailTTLSeconds <= 0)
+	{
+		return;
+	}
+	cutoff = WorldInfo.RealTimeSeconds - float(AuthFailTTLSeconds);
+	for (i = authFails.length - 1; i >= 0; i--)
+	{
+		// Records written before this patch shipped have lastUpdateRT == 0,
+		// which is correctly older than any cutoff > 0 and gets reaped.
+		if (authFails[i].lastUpdateRT < cutoff)
+		{
+			authFails.remove(i, 1);
+		}
+	}
+}
+
+/**
+ * Periodic tick fired by WebAdminMemWatch. Drains stale authFails and
+ * emits a single log line of suspect counters so operators can trend
+ * memory-related growth from KFGame.log without restarting the server:
+ *   grep '\[mem-watch\]' KFGame.log
+ */
+function cleanupTick()
+{
+	evictStaleAuthFails();
+	`Log("[mem-watch] authFails="$authFails.Length$" handlers="$handlers.Length$" rt="$WorldInfo.RealTimeSeconds,,'WebAdmin');
 }
 
 function resetAuthFail(out WebAdminQuery q, string username)
@@ -1310,4 +1399,7 @@ defaultproperties
 	defaultAuthClass=class'BasicWebAdminAuth'
 	defaultSessClass=class'SessionHandler'
 	defaultDataStoreCacheClass=class'DataStoreCacheKF'
+	AuthFailTTLSeconds=3600
+	MaxAuthFailRecords=1024
+	MemWatchIntervalSeconds=600
 }

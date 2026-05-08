@@ -269,6 +269,21 @@ function Shutdown()
         SetMaterialParameter(0);
     }
 
+    // Detach the steam PSC if one was created — mirrors the BleedIncapPSC
+    // teardown pattern in KFPawn_Monster (DeactivateSystem + DetachComponent
+    // + null). Without this, a PSC attached via Mesh.AttachComponentToSocket
+    // in ToggleEffects( bEnabled=true ) stays attached to the mesh after
+    // shutdown.
+    if( SteamingEffect != none )
+    {
+        if( PawnOwner != none && PawnOwner.Mesh != none )
+        {
+            PawnOwner.Mesh.DetachComponent( SteamingEffect );
+        }
+        SteamingEffect.DeactivateSystem();
+        SteamingEffect = none;
+    }
+
     Super.Shutdown();
 }
 
